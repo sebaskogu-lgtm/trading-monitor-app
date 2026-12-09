@@ -56,11 +56,21 @@ def init_db():
   try:
     with conn:
       with conn.cursor() as cursor:
-        cursor.execute("CREATE TABLE IF NOT EXISTS configuracion (id INT PRIMARY KEY, mercado_actual TEXT, datos TEXT);")
-        cursor.execute("SELECT mercado_actual, datos FROM configuracion WHERE id=1;")
+        cursor.execute("CREATE TABLE IF NOT EXISTS configuracion_v2 (id INT PRIMARY KEY, mercado_actual TEXT, datos TEXT);")
+        cursor.execute("SELECT mercado_actual, datos FROM configuracion_v2 WHERE id=1;")
         row = cursor.fetchone()
         if not row:
-          cursor.execute("INSERT INTO configuracion (id, mercado_actual, datos) VALUES (1, %s, %s);", (APP_CONFIG["mercado_actual"], json.dumps(APP_CONFIG["datos"])))
+          # Migracion unica: la tabla antigua "configuracion" (activos, cartera) se copia a NY, sin modificarla.
+          try:
+            cursor.execute("SELECT activos, cartera FROM configuracion WHERE id=1;")
+            leg = cursor.fetchone()
+            if leg:
+              ac, ca = json.loads(leg[0] or "[]"), json.loads(leg[1] or "[]")
+              if ac: APP_CONFIG["datos"]["NY"]["activos"] = ac
+              if ca: APP_CONFIG["datos"]["NY"]["cartera"] = ca
+          except Exception:
+            conn.rollback()
+          cursor.execute("INSERT INTO configuracion_v2 (id, mercado_actual, datos) VALUES (1, %s, %s);", (APP_CONFIG["mercado_actual"], json.dumps(APP_CONFIG["datos"])))
         else:
           APP_CONFIG["mercado_actual"] = row[0] or "NY"
           if row[1]: APP_CONFIG["datos"] = json.loads(row[1])
@@ -86,7 +96,7 @@ def db_save_all_data(forzar=False):
     try:
       with conn:
         with conn.cursor() as cursor:
-          cursor.execute("UPDATE configuracion SET mercado_actual = %s, datos = %s WHERE id=1;", (APP_CONFIG["mercado_actual"], json.dumps(APP_CONFIG["datos"])))
+          cursor.execute("UPDATE configuracion_v2 SET mercado_actual = %s, datos = %s WHERE id=1;", (APP_CONFIG["mercado_actual"], json.dumps(APP_CONFIG["datos"])))
     except Exception: pass
     finally:
       try: conn.close()
