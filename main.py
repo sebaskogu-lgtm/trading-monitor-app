@@ -1,34 +1,4 @@
-# ==============================================================================
-# REQUERIMIENTOS E INSTALACIÓN AUTOMÁTICA
-# ==============================================================================
 import os
-import subprocess
-import sys
-
-requirements_content = """fastapi
-uvicorn
-yfinance
-pydantic
-pandas
-pytz
-psycopg2-binary
-"""
-
-with open("requirements.txt", "w") as f:
-  f.write(requirements_content)
-
-try:
-  import fastapi
-  import pandas
-  import pydantic
-  import uvicorn
-  import yfinance
-  import pytz
-  import psycopg2
-except ImportError:
-  subprocess.check_call(
-      [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"]
-  )
 
 # ==============================================================================
 # CÓDIGO PRINCIPAL
@@ -37,7 +7,6 @@ import asyncio
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -45,6 +14,7 @@ from pydantic import BaseModel
 import pandas as pd
 import psycopg2
 import pytz
+import uvicorn
 import yfinance as yf
 
 app = FastAPI(title="Trading Monitor Pro")
@@ -76,40 +46,51 @@ def get_db_connection():
   if not DATABASE_URL: return None
   try:
     url = DATABASE_URL + "?sslmode=require" if "?" not in DATABASE_URL else DATABASE_URL
-    return psycopg2.connect(url)
-  except: return None
+    return psycopg2.connect(url, connect_timeout=10)
+  except Exception: return None
 
 def init_db():
   global APP_CONFIG
   conn = get_db_connection()
   if not conn: return
   try:
-    cursor = conn.cursor()
-    cursor.execute("CREATE TABLE IF NOT EXISTS configuracion (id INT PRIMARY KEY, mercado_actual TEXT, datos TEXT);")
-    cursor.execute("SELECT mercado_actual, datos FROM configuracion WHERE id=1;")
-    row = cursor.fetchone()
-    if not row:
-      cursor.execute("INSERT INTO configuracion (id, mercado_actual, datos) VALUES (1, %s, %s);", (APP_CONFIG["mercado_actual"], json.dumps(APP_CONFIG["datos"])))
-    else:
-      APP_CONFIG["mercado_actual"] = row[0] or "NY"
-      if row[1]: APP_CONFIG["datos"] = json.loads(row[1])
-    conn.commit()
-    cursor.close()
-    conn.close()
-  except: pass
+    with conn:
+      with conn.cursor() as cursor:
+        cursor.execute("CREATE TABLE IF NOT EXISTS configuracion (id INT PRIMARY KEY, mercado_actual TEXT, datos TEXT);")
+        cursor.execute("SELECT mercado_actual, datos FROM configuracion WHERE id=1;")
+        row = cursor.fetchone()
+        if not row:
+          cursor.execute("INSERT INTO configuracion (id, mercado_actual, datos) VALUES (1, %s, %s);", (APP_CONFIG["mercado_actual"], json.dumps(APP_CONFIG["datos"])))
+        else:
+          APP_CONFIG["mercado_actual"] = row[0] or "NY"
+          if row[1]: APP_CONFIG["datos"] = json.loads(row[1])
+  except Exception: pass
+  finally:
+    try: conn.close()
+    except Exception: pass
 
 init_db()
 
-def db_save_all_data():
-  conn = get_db_connection()
-  if not conn: return
-  try:
-    cursor = conn.cursor()
-    cursor.execute("UPDATE configuracion SET mercado_actual = %s, datos = %s WHERE id=1;", (APP_CONFIG["mercado_actual"], json.dumps(APP_CONFIG["datos"])))
-    conn.commit()
-    cursor.close()
-    conn.close()
-  except: pass
+_ultimo_guardado = 0.0
+_db_lock = threading.Lock()
+
+def db_save_all_data(forzar=False):
+  # Guarda como maximo cada 30 s (salvo forzar) y siempre cierra la conexion.
+  global _ultimo_guardado
+  ahora = time.time()
+  if not forzar and ahora - _ultimo_guardado < 30: return
+  with _db_lock:
+    _ultimo_guardado = ahora
+    conn = get_db_connection()
+    if not conn: return
+    try:
+      with conn:
+        with conn.cursor() as cursor:
+          cursor.execute("UPDATE configuracion SET mercado_actual = %s, datos = %s WHERE id=1;", (APP_CONFIG["mercado_actual"], json.dumps(APP_CONFIG["datos"])))
+    except Exception: pass
+    finally:
+      try: conn.close()
+      except Exception: pass
 
 CATALOGO_TICKERS = {
     # NY
@@ -158,8 +139,8 @@ class PosicionModel(BaseModel):
 class ReordenarModel(BaseModel): activos: list
 class SimuladorModel(BaseModel): capital: float; fracciones: bool; sin_materias: bool; movimientos_bruscos: bool
 
-def obtener_info_horario():
-  m_act = APP_CONFIG["mercado_actual"]
+def obtener_info_horario(m_act=None):
+  m_act = m_act or APP_CONFIG["mercado_actual"]
   if m_act == "LONDRES": tz_str, n_m, h_o, m_o, h_c, m_c, lunch = "Europe/London", "Londres", 8, 0, 16, 30, False
   elif m_act == "ASIA": tz_str, n_m, h_o, m_o, h_c, m_c, lunch = "Asia/Tokyo", "Asia", 9, 0, 15, 30, True
   else: tz_str, n_m, h_o, m_o, h_c, m_c, lunch = "America/New_York", "NY", 9, 30, 16, 0, False
@@ -188,30 +169,57 @@ def get_bandera(mercado):
     if mercado == "LONDRES": return "🇬🇧"
     return "🇯🇵"
 
-def procesar_ticker(symbol, tf_local, mercado):
-  ahora = time.time()
-  if symbol in cache_yf and cache_yf[symbol]["tf"] == tf_local and (ahora - cache_yf[symbol]["time"] < 35):
-    return cache_yf[symbol]["data"]
+import gc
 
-  per, inter = obtener_config_tf(tf_local)
+CACHE_TTL_ABIERTO = 50      # segundos
+CACHE_TTL_CERRADO = 900     # mercado cerrado: refresco lento
+MACRO_TTL = 3600            # tendencia diaria: una vez por hora
+MAX_FILAS = 200             # velas que se conservan por activo
+LOTE_DESCARGA = 8           # simbolos por llamada a yfinance
+
+cache_macro = {}
+_dl_lock = threading.Lock()
+_despertar = threading.Event()
+
+def _ttl(mercado):
   try:
-    tendencia_macro = "ALZA"
-    if tf_local in ["1h", "4h"]:
+    abierto = obtener_info_horario(mercado)[0].startswith("🟢")
+  except Exception:
+    abierto = True
+  return CACHE_TTL_ABIERTO if abierto else CACHE_TTL_CERRADO
+
+def _fresco(symbol, tf_local, mercado):
+  c = cache_yf.get(symbol)
+  return bool(c and c["tf"] == tf_local and (time.time() - c["time"] < _ttl(mercado)))
+
+def _descargar(symbols, period, interval):
+  """Una sola llamada a yfinance por lote, sin hilos propios. Devuelve {symbol: DataFrame}."""
+  out = {}
+  for i in range(0, len(symbols), LOTE_DESCARGA):
+    chunk = symbols[i:i + LOTE_DESCARGA]
+    try:
+      raw = yf.download(tickers=chunk, period=period, interval=interval, group_by="ticker", progress=False, threads=False)
+    except Exception:
+      continue
+    if raw is None or raw.empty: continue
+    multi = hasattr(raw.columns, "nlevels") and raw.columns.nlevels > 1
+    for sym in chunk:
       try:
-        df_m = yf.download(tickers=symbol, period="6mo", interval="1d", progress=False)
-        if not df_m.empty:
-          if hasattr(df_m.columns, "nlevels") and df_m.columns.nlevels > 1: df_m.columns = df_m.columns.get_level_values(0)
-          sm9 = df_m["Close"].rolling(9).mean().iloc[-1]
-          sm21 = df_m["Close"].rolling(21).mean().iloc[-1]
-          if not pd.isna(sm9) and not pd.isna(sm21): tendencia_macro = "ALZA" if sm9 > sm21 else "BAJA"
-      except: pass
+        if multi and sym in raw.columns.get_level_values(0): d = raw[sym]
+        elif len(chunk) == 1:
+          d = raw.copy()
+          if multi: d.columns = d.columns.get_level_values(-1)
+        else: continue
+        d = d.dropna(subset=["Close"]).tail(MAX_FILAS if interval != "1d" else 130).copy()
+        if not d.empty: out[sym] = d
+      except Exception:
+        continue
+    del raw
+  gc.collect()
+  return out
 
-    df = yf.download(tickers=symbol, period=per, interval=inter, progress=False)
-    if df.empty: return None
-    if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1: df.columns = df.columns.get_level_values(0)
-
-    if tf_local == "4h" and len(df) >= 4: df = df.resample("4h").agg({"Open":"first", "High":"max", "Low":"min", "Close":"last", "Volume":"sum"}).dropna()
-
+def _calcular(symbol, tf_local, mercado, df, tendencia_macro):
+  try:
     if len(df) >= 20:
       df["SMA_9"] = df["Close"].rolling(9).mean()
       df["SMA_21"] = df["Close"].rolling(21).mean()
@@ -287,48 +295,89 @@ def procesar_ticker(symbol, tf_local, mercado):
           "sparkline_color": "#4ade80" if tendencia == "ALZA" else "#f87171",
           "bandera": get_bandera(mercado)
       }
-      cache_yf[symbol] = {"tf": tf_local, "time": ahora, "data": res}
       return res
   except Exception: pass
   return None
 
-def escaneo_autonomo():
+def preparar(items, tf_local):
+  """items: {symbol: mercado}. Descarga solo lo que esta vencido y llena la cache compartida."""
+  with _dl_lock:
+    need = [s for s, m in items.items() if not _fresco(s, tf_local, m)]
+    if not need: return
+    per, inter = obtener_config_tf(tf_local)
+    ahora = time.time()
+    if tf_local in ("1h", "4h"):
+      mac = [s for s in need if s not in cache_macro or ahora - cache_macro[s][0] > MACRO_TTL]
+      if mac:
+        for sym, dm in _descargar(mac, "6mo", "1d").items():
+          sm9 = dm["Close"].rolling(9).mean().iloc[-1]
+          sm21 = dm["Close"].rolling(21).mean().iloc[-1]
+          if not pd.isna(sm9) and not pd.isna(sm21):
+            cache_macro[sym] = (ahora, "ALZA" if sm9 > sm21 else "BAJA")
+    frames = _descargar(need, per, inter)
+    for sym in need:
+      df = frames.get(sym)
+      if df is None or df.empty: continue
+      if tf_local == "4h" and len(df) >= 4:
+        df = df.resample("4h").agg({"Open":"first", "High":"max", "Low":"min", "Close":"last", "Volume":"sum"}).dropna()
+      macro = cache_macro.get(sym, (0, "ALZA"))[1] if tf_local in ("1h", "4h") else "ALZA"
+      r = _calcular(sym, tf_local, items[sym], df, macro)
+      if r: cache_yf[sym] = {"tf": tf_local, "time": time.time(), "data": r}
+    del frames
+    gc.collect()
+
+def procesar_ticker(symbol, tf_local, mercado):
+  """Lee de la cache compartida; si no esta, descarga ese simbolo."""
+  if not _fresco(symbol, tf_local, mercado):
+    preparar({symbol: mercado}, tf_local)
+  c = cache_yf.get(symbol)
+  return c["data"] if c and c["tf"] == tf_local else None
+
+def _escanear(m_act):
   global recomendaciones_escaner
-  while True:
-    try:
-      m_act = APP_CONFIG["mercado_actual"]
-      pool = POOLS_ESCANER.get(m_act, POOLS_ESCANER["NY"])
-      with ThreadPoolExecutor(max_workers=5) as ex:
-        res = [r for r in ex.map(lambda s: procesar_ticker(s, timeframe_actual, m_act), pool) if r]
-      ops = [r for r in res if "BUENA ENTRADA" in r["estado_entrada"] or "PREPARANDO" in r["estado_entrada"] or "REBOTE" in r["estado_entrada"] or "MOVIMIENTO" in r["estado_entrada"]]
-      ops.sort(key=lambda x: 0 if "MOVIMIENTO" in x["estado_entrada"] else (1 if "BUENA ENTRADA" in x["estado_entrada"] else 2))
-      recomendaciones_escaner = [{"ticker": r["symbol"], "precio": r["precio"], "tp": r["tp_tecnico"], "sl": r["soporte_tecnico"], "rsi": r["rsi"], "estado": r["estado_entrada"], "bandera": r["bandera"]} for r in ops[:5]]
-    except: pass
-    time.sleep(120)
+  pool = POOLS_ESCANER.get(m_act, POOLS_ESCANER["NY"])
+  res = [procesar_ticker(s, timeframe_actual, m_act) for s in pool]
+  res = [r for r in res if r]
+  ops = [r for r in res if "BUENA ENTRADA" in r["estado_entrada"] or "PREPARANDO" in r["estado_entrada"] or "REBOTE" in r["estado_entrada"] or "MOVIMIENTO" in r["estado_entrada"]]
+  ops.sort(key=lambda x: 0 if "MOVIMIENTO" in x["estado_entrada"] else (1 if "BUENA ENTRADA" in x["estado_entrada"] else 2))
+  recomendaciones_escaner = [{"ticker": r["symbol"], "precio": r["precio"], "tp": r["tp_tecnico"], "sl": r["soporte_tecnico"], "rsi": r["rsi"], "estado": r["estado_entrada"], "bandera": r["bandera"]} for r in ops[:5]]
 
 def procesar_lote_mercado():
+  """Un solo ciclo: activos del usuario + pool del escaner en una descarga compartida."""
   global estado_mercado
   m_act = APP_CONFIG["mercado_actual"]
-  lista = APP_CONFIG["datos"][m_act]["activos"]
-  with ThreadPoolExecutor(max_workers=5) as ex:
-    res = list(ex.map(lambda s: procesar_ticker(s, timeframe_actual, m_act), lista))
+  lista = list(APP_CONFIG["datos"][m_act]["activos"])
+  items = {s: m_act for s in lista}
+  for s in POOLS_ESCANER.get(m_act, POOLS_ESCANER["NY"]): items.setdefault(s, m_act)
+  preparar(items, timeframe_actual)
   nuevo_estado = {}
-  for r in res:
-    if r:
-      sym = r["symbol"]
-      nuevo_estado[sym] = r
-      if "BUENA ENTRADA" in r["estado_entrada"] or "REBOTE" in r["estado_entrada"] or "MOVIMIENTO" in r["estado_entrada"]:
-        _registrar_alerta(sym, f"🟢 ALERTA ({r['estado_entrada']}) | TP: ${r['tp_tecnico']}", r["precio"], r["hora"], r["soporte_tecnico"], r["tp_tecnico"], m_act)
-      _evaluar_cartera(sym, r["precio"], r["sma9"], r["sma21"], r["soporte_tecnico"], r["atr"], r["hora"], m_act)
+  for sym in lista:
+    c = cache_yf.get(sym)
+    if not c or c["tf"] != timeframe_actual: continue
+    r = c["data"]
+    nuevo_estado[sym] = r
+    if "BUENA ENTRADA" in r["estado_entrada"] or "REBOTE" in r["estado_entrada"] or "MOVIMIENTO" in r["estado_entrada"]:
+      _registrar_alerta(sym, f"🟢 ALERTA ({r['estado_entrada']}) | TP: ${r['tp_tecnico']}", r["precio"], r["hora"], r["soporte_tecnico"], r["tp_tecnico"], m_act)
+    _evaluar_cartera(sym, r["precio"], r["sma9"], r["sma21"], r["soporte_tecnico"], r["atr"], r["hora"], m_act)
   estado_mercado = nuevo_estado
-  for q in SSE_SUBSCRIBERS:
+  _escanear(m_act)
+  for q in list(SSE_SUBSCRIBERS):
     try: q.put_nowait("update")
-    except: pass
+    except Exception: pass
 
 def analizar_mercado():
+  """Unico bucle. Mercado cerrado: cada 5 min. Los endpoints lo despiertan con _despertar."""
   while True:
-    procesar_lote_mercado()
-    time.sleep(INTERVALO_SEGUNDOS)
+    try: procesar_lote_mercado()
+    except Exception: pass
+    try: abierto = obtener_info_horario()[0].startswith("🟢")
+    except Exception: abierto = True
+    _despertar.wait(INTERVALO_SEGUNDOS if abierto else 300)
+    _despertar.clear()
+
+@app.on_event("startup")
+def _arrancar():
+  threading.Thread(target=analizar_mercado, daemon=True).start()
 
 def _evaluar_cartera(symbol, precio, sma9, sma21, sop, atr, hora, mercado):
   cartera = APP_CONFIG["datos"][mercado]["cartera"]
@@ -361,8 +410,6 @@ def _registrar_alerta(sym, ev, pre, hr, sl, tp, mer):
     L.insert(0, {"symbol": sym, "evento": ev, "precio": pre, "hora": hr, "sl": sl, "tp": tp, "bandera": get_bandera(mer)})
     historial_alertas[mer] = L[:20]
 
-threading.Thread(target=analizar_mercado, daemon=True).start()
-threading.Thread(target=escaneo_autonomo, daemon=True).start()
 
 @app.get("/api/data")
 def obtener_datos():
@@ -407,9 +454,9 @@ async def agregar_activo(req: Request):
   sym = auto_sufijo(sym, mer)
   if sym and sym not in APP_CONFIG["datos"][mer]["activos"]:
     APP_CONFIG["datos"][mer]["activos"].append(sym)
-    db_save_all_data()
+    db_save_all_data(forzar=True)
     if mer == APP_CONFIG["mercado_actual"]:
-      threading.Thread(target=procesar_lote_mercado, daemon=True).start()
+      _despertar.set()
   return {"status": "ok"}
 
 @app.post("/api/remove")
@@ -418,7 +465,7 @@ async def eliminar_activo(req: Request):
   sym = d.get("ticker", "").strip().upper()
   if sym in APP_CONFIG["datos"][APP_CONFIG["mercado_actual"]]["activos"]:
     APP_CONFIG["datos"][APP_CONFIG["mercado_actual"]]["activos"].remove(sym)
-    db_save_all_data()
+    db_save_all_data(forzar=True)
     if sym in estado_mercado: del estado_mercado[sym]
     for q in SSE_SUBSCRIBERS:
       try: q.put_nowait("update")
@@ -430,9 +477,9 @@ def cambiar_mercado(item: MercadoModel):
   global estado_mercado
   if item.mercado in ["NY", "LONDRES", "ASIA"]:
     APP_CONFIG["mercado_actual"] = item.mercado
-    db_save_all_data()
+    db_save_all_data(forzar=True)
     estado_mercado = {}
-    threading.Thread(target=procesar_lote_mercado, daemon=True).start()
+    _despertar.set()
   return {"status": "ok"}
 
 @app.post("/api/timeframe")
@@ -441,7 +488,7 @@ def cambiar_timeframe(item: TimeframeModel):
   if item.timeframe in ["1h", "4h", "1d"]:
     timeframe_actual = item.timeframe
     estado_mercado = {}
-    threading.Thread(target=procesar_lote_mercado, daemon=True).start()
+    _despertar.set()
   return {"status": "ok"}
 
 @app.post("/api/cartera/add")
@@ -457,8 +504,8 @@ def agregar_cartera(i: PosicionModel):
       "timeframe": i.timeframe, "precio_actual": i.precio_compra, "pnl_porcentaje": 0.0, "estado": "🔵 MANTENER",
       "analisis_sl": "Analizando...", "bandera": get_bandera(m)
   })
-  db_save_all_data()
-  threading.Thread(target=procesar_lote_mercado, daemon=True).start()
+  db_save_all_data(forzar=True)
+  _despertar.set()
   return {"status": "ok"}
 
 @app.post("/api/cartera/remove")
@@ -467,7 +514,7 @@ async def eliminar_cartera(req: Request):
   sym = d.get("ticker", "").strip().upper()
   m = APP_CONFIG["mercado_actual"]
   APP_CONFIG["datos"][m]["cartera"] = [p for p in APP_CONFIG["datos"][m]["cartera"] if p["ticker"] != sym]
-  db_save_all_data()
+  db_save_all_data(forzar=True)
   for q in SSE_SUBSCRIBERS:
     try: q.put_nowait("update")
     except: pass
@@ -517,8 +564,8 @@ def endpoint_simulador(item: SimuladorModel):
     res["mercado_origen"] = m
     return res
 
-  with ThreadPoolExecutor(max_workers=10) as ex:
-    r_list = list(ex.map(fetch_sim, tickers_eval))
+  preparar({t: m for t, m in tickers_eval}, timeframe_actual)
+  r_list = [fetch_sim(t) for t in tickers_eval]
     
   validos = [r for r in r_list if r]
   validos.sort(key=lambda x: x["sim_rat"], reverse=True)

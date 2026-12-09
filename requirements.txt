@@ -1,5 +1,8 @@
-fastapi
-uvicorn
-yfinance
-pydantic
-pandas
+fastapi==0.162.5
+uvicorn==0.54.0
+yfinance==1.8.0
+pydantic==2.14.4
+pandas==2.3.3
+numpy==2.2.6
+pytz==2026.6
+psycopg2-binary==2.9.13
